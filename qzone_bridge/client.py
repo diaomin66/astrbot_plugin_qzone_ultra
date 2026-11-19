@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from contextlib import asynccontextmanager
 import base64
 import json
 import time
@@ -63,8 +65,15 @@ from .parser import (
     unwrap_payload,
 )
 from .render import cookie_summary
-from .source_policy import is_remote_media_url_allowed, is_windows_drive_path, resolve_remote_media_redirect
+from .source_policy import (
+    RemoteMediaUrlCheck,
+    check_remote_media_redirect,
+    check_remote_media_url,
+    is_windows_drive_path,
+)
 from .utils import extract_callback_json, json_loads, now_iso
+
+_RETRY_WRITES: contextvars.ContextVar[tuple[int, bool] | None] = contextvars.ContextVar("qzone_retry_writes", default=None)
 
 log = get_logger(__name__)
 H5_VIDEO_REQUEST_TIMEOUT_SECONDS = 300.0
@@ -114,6 +123,21 @@ IMAGE_SOURCE_CACHE_MAX_ITEMS = 16
 IMAGE_SOURCE_CACHE_MAX_ITEM_BYTES = 8 * 1024 * 1024
 IMAGE_SOURCE_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 REMOTE_IMAGE_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _remote_media_policy_error(result: RemoteMediaUrlCheck, *, redirect: bool = False) -> QzoneParseError:
+    messages = {
+        "INVALID_URL": "URL 格式无效",
+        "UNSAFE_HOST": "主机地址不安全",
+        "DNS_LOOKUP_FAILED": "域名解析失败",
+        "UNSAFE_DNS": "DNS 结果不是公网地址",
+    }
+    reason = result.code if result.code in messages else "INVALID_URL"
+    stage = "图片跳转地址校验失败" if redirect else "图片来源校验失败"
+    return QzoneParseError(
+        f"{stage}（{reason}）：{messages[reason]}；主机={result.host}",
+        detail={"reason": reason, "host": result.host},
+    )
 
 
 @dataclass(slots=True)
@@ -275,8 +299,9 @@ class QzoneClient:
             code = int(raw_code or 0)
         except (TypeError, ValueError):
             code = 0
-        message = str(detail.get("message") or detail.get("msg") or exc)
-        return code == -10005 or "未输入内容" in message
+        # Only the structured validation code proves the server rejected this
+        # request before creating/updating a post; message text is not enough.
+        return code == -10005
 
     def _raise_payload_error(self, payload: Any, response: httpx.Response) -> None:
         if not isinstance(payload, dict):
@@ -446,7 +471,12 @@ class QzoneClient:
             raise QzoneNeedsRebind("Cookie 缺少 p_skey 或 skey，无法计算 g_tk")
 
         params = self._merge_params(params, hostuin=hostuin, attach_token=attach_token)
-        attempts = self.max_retries if max_attempts is None else max(1, int(max_attempts))
+        write_policy = _RETRY_WRITES.get()
+        protected_write = (method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
+                           and write_policy is not None and write_policy[0] == id(self) and not write_policy[1])
+        attempts = 1 if protected_write else (self.max_retries if max_attempts is None else max(1, int(max_attempts)))
+        if protected_write:
+            follow_qzone_redirects = False
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
@@ -539,6 +569,14 @@ class QzoneClient:
                 await asyncio.sleep(min(2.0 * attempt, 6.0))
         assert last_exc is not None
         raise last_exc
+
+    @asynccontextmanager
+    async def write_retry_policy(self, retry_writes: bool):
+        token = _RETRY_WRITES.set((id(self), bool(retry_writes)))
+        try:
+            yield
+        finally:
+            _RETRY_WRITES.reset(token)
 
     @staticmethod
     def _parse_response_payload(text: str, response: httpx.Response) -> Any:
@@ -1125,16 +1163,27 @@ class QzoneClient:
         )
 
     async def _load_image_source(self, media: dict[str, Any]) -> tuple[bytes, str, str]:
-        item = normalize_media_item(media, default_kind="image")
+        try:
+            item = normalize_media_item(media, default_kind="image")
+        except (TypeError, ValueError, UnicodeError):
+            raw_source = media.get("source", "") if isinstance(media, dict) else ""
+            result = await asyncio.to_thread(check_remote_media_url, str(raw_source or ""))
+            raise _remote_media_policy_error(result)
         if item is None or not item.source:
             raise QzoneParseError("图片来源为空或无效")
 
         source = item.source.strip()
+        try:
+            parsed = urlparse(source)
+        except (TypeError, ValueError, UnicodeError):
+            result = await asyncio.to_thread(check_remote_media_url, source)
+            raise _remote_media_policy_error(result)
+        if parsed.scheme.lower() in {"http", "https"}:
+            result = await asyncio.to_thread(check_remote_media_url, source)
+            if not result.allowed:
+                raise _remote_media_policy_error(result)
         filename = item.name or source_name(source) or "image.jpg"
         mime_type = item.mime_type
-        parsed = urlparse(source)
-        if parsed.scheme.lower() in {"http", "https"} and not await asyncio.to_thread(is_remote_media_url_allowed, source):
-            raise QzoneParseError("图片 URL 不安全，仅允许 http/https 公网地址", detail={"url": source})
         cached = self._cached_image_source(source) if parsed.scheme.lower() in {"http", "https"} else None
         if cached is not None:
             cached_data, cached_mime = cached
@@ -1166,12 +1215,13 @@ class QzoneClient:
                         if response.status_code in QZONE_REDIRECT_STATUS_CODES:
                             if redirect_count >= 3:
                                 raise QzoneRequestError("图片跳转次数过多", detail={"url": source})
-                            redirected = resolve_remote_media_redirect(
+                            redirected, redirect_check = await asyncio.to_thread(
+                                check_remote_media_redirect,
                                 current_url,
                                 response.headers.get("location", ""),
                             )
                             if not redirected:
-                                raise QzoneParseError("图片跳转地址不安全", detail={"url": current_url})
+                                raise _remote_media_policy_error(redirect_check, redirect=True)
                             current_url = redirected
                             continue
                         if response.status_code >= 400:
@@ -1331,7 +1381,11 @@ class QzoneClient:
             )
             errors = [result for result in results if isinstance(result, Exception)]
             if errors:
-                if not all(isinstance(error, QzoneRequestError) for error in errors):
+                policy = _RETRY_WRITES.get()
+                protected_scope = bool(policy and policy[0] == id(self) and not policy[1])
+                if protected_scope or not all(isinstance(error, QzoneRequestError) for error in errors):
+                    # In a protected single-attempt publication, an upload error
+                    # may follow an accepted write with a lost response.
                     raise errors[0]
                 log.debug("parallel qzone image upload failed; retrying failed items sequentially", exc_info=errors[0])
                 for (index, photo), result in zip(pending, results):

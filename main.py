@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable, Iterator
+from typing import Any, Awaitable, Callable, Iterable, Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from astrbot.api import logger
@@ -36,13 +36,14 @@ except Exception:
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
 PLUGIN_DATA_NAME_FALLBACK = "astrbot_plugin_qzone_ultra"
-REQUIRED_QZONE_BRIDGE_API_VERSION = 2026061301
+REQUIRED_QZONE_BRIDGE_API_VERSION = 2026110801
 LEGACY_MIGRATION_FILES = ("state.json", "drafts.json", "posts.json", "auto_comment_state.json")
 LEGACY_MIGRATION_SENTINEL = ".legacy-qzone-migration.json"
 LEGACY_MIGRATION_LOCK = ".legacy-qzone-migration.lock"
 AUTO_BIND_RETRY_ATTEMPTS = 3
 AUTO_BIND_RETRY_DELAY_SECONDS = 1.0
 UNKNOWN_POST_TIME_TEXT = "未知时间"
+
 
 SENSITIVE_LOG_KEYS = {
     "cookie",
@@ -524,11 +525,14 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
         return False
 
     contract_methods = {
-        "qzone_bridge.drafts": {"DraftStore": ("add_async", "get_async", "list_async", "update_async")},
-        "qzone_bridge.llm": {"QzoneLLM": ("generate_news_post_text", "describe_images")},
+        "qzone_bridge.drafts": {"DraftStore": ("add_async", "get_async", "list_async", "update_async", "claim_publish_async", "snapshot_publish_async", "complete_publish_async", "mark_unknown_async", "release_publish_async")},
+        "qzone_bridge.llm": {"QzoneLLM": ("generate_news_post_text", "generate_guarded_text", "generate_persona_visual_projection", "prepare_persona_snapshot", "describe_images")},
         "qzone_bridge.posts": {"PostStore": ("get_async", "list_async", "upsert_async")},
         "qzone_bridge.settings": {"PluginSettings": ("from_mapping",)},
         "qzone_bridge.json_store": {"AtomicItemStoreFile": ("read_async", "write_async", "transact_async")},
+        "qzone_bridge.page_api": {"QzonePageApi": ("start_life_draft", "get_life_draft", "life_draft_preview", "close")},
+        "qzone_bridge.page_life": {"PageLifeJobStore": ("admit", "get_by_request", "begin_publish", "mark_published", "release_publish", "fail", "close")},
+        "qzone_bridge.client": {"QzoneClient": ("write_retry_policy",)},
     }
     for module_name, classes in contract_methods.items():
         module = sys.modules.get(module_name)
@@ -544,6 +548,10 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
                     return False
 
     contract_attributes = {
+        "qzone_bridge.life_context": (
+            "capture_life_inputs", "project_life_context", "unknown_life_context",
+            "LifeTimezoneError", "LifeOperationInputs", "LifeContextProjection", "LifeDepictionSnapshot",
+        ),
         "qzone_bridge.media": (
             "base64_media_source",
             "collapse_single_video_cover_companion_media",
@@ -551,9 +559,15 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
             "collect_post_payload",
             "parse_cq_message",
         ),
-        "qzone_bridge.page_api": ("PAGE_DETAIL_TIMEOUT_SECONDS", "PAGE_STATUS_TIMEOUT_SECONDS"),
+        "qzone_bridge.page_api": ("PAGE_DETAIL_TIMEOUT_SECONDS", "PAGE_STATUS_TIMEOUT_SECONDS", "PAGE_LIFE_PREVIEW_TIMEOUT_SECONDS"),
         "qzone_bridge.publish_renderer": ("combine_rendered_post_cards", "SUPPORTS_COMMENT_RESULT_SECTIONS"),
         "qzone_bridge.social": ("extract_nickname",),
+        "qzone_bridge.source_policy": ("check_remote_media_url", "check_remote_media_redirect"),
+        "qzone_bridge.persona_guard": (
+            "PersonaConsistencyError", "GenerationTimeoutError", "generation_scope", "generation_phase",
+            "parse_review", "parse_visual_projection"
+        ),
+        "qzone_bridge.errors": ("LifeGenerationError",),
     }
     for module_name, attributes in contract_attributes.items():
         module = sys.modules.get(module_name)
@@ -569,6 +583,7 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
 
     contract_class_attributes = {
         "qzone_bridge.selection": {"PostSelection": ("has_explicit_input",)},
+        "qzone_bridge.life_context": {"LifeDepictionSnapshot": ("visual_persona_id", "outfit", "label", "prompt_context")},
     }
     for module_name, classes in contract_class_attributes.items():
         module = sys.modules.get(module_name)
@@ -584,6 +599,9 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
                     return False
 
     contract_dataclass_fields = {
+        "qzone_bridge.life_context": {
+            "LifeDepictionSnapshot": ("visual_persona_id", "outfit", "label"),
+        },
         "qzone_bridge.settings": {
             "PluginSettings": (
                 "random_comment_notify",
@@ -603,6 +621,8 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
                 "life_publish_enabled",
                 "life_publish_use_life_context",
                 "life_publish_use_llm_image_prompt",
+                "life_publish_inherit_persona_visual",
+                "life_publish_persona_visual_prompt",
                 "life_publish_use_omnidraw_selfie",
                 "life_publish_auto_caption",
                 "life_publish_mode",
@@ -610,9 +630,41 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
                 "life_publish_aspect_ratio",
                 "life_publish_size",
                 "life_publish_extra_params",
+                "life_publish_generation_timeout_seconds",
+                "life_publish_image_timeout_seconds",
+                "life_publish_text_timeout_seconds",
                 "life_publish_static_caption",
                 "life_publish_image_prompt_template",
+                "life_publish_timezone",
+                "life_publish_image_style_prompt",
                 "life_publish_caption_prompt",
+                "persona_id",
+                "context_umo",
+                "persona_consistency_check",
+                "auto_reply_enabled",
+                "auto_reply_poll_interval",
+                "auto_reply_delay_min",
+                "auto_reply_delay_max",
+                "auto_reply_recent_posts",
+                "auto_reply_max_per_run",
+                "auto_reply_daily_limit",
+                "auto_reply_skip_low_information",
+                "auto_reply_probability",
+                "auto_reply_ignore_users",
+            )
+        },
+        "qzone_bridge.auto_reply": {
+            "AutoReplyConfig": (
+                "enabled",
+                "poll_interval",
+                "delay_min",
+                "delay_max",
+                "recent_posts",
+                "max_per_run",
+                "daily_limit",
+                "skip_low_information",
+                "reply_probability",
+                "ignore_users",
             )
         },
     }
@@ -631,25 +683,77 @@ def _qzone_bridge_contract_is_current(package_root: Path) -> bool:
             for field_name in fields:
                 if field_name not in dataclass_fields:
                     return False
+            if class_name == "LifeDepictionSnapshot":
+                params = getattr(cls, "__dataclass_params__", None)
+                if params is None or not params.frozen or not callable(getattr(cls, "prompt_context", None)):
+                    return False
 
     signature_contracts = {
-        "qzone_bridge.controller": {"QzoneDaemonController.list_feeds": "record_recent"},
-        "qzone_bridge.daemon": {"QzoneDaemonService.list_feeds": "record_recent"},
-        "qzone_bridge.page_api": {"QzonePageApi.__init__": "preload_scheduler"},
+        "qzone_bridge.life_context": {
+            "capture_life_inputs": ("timezone_label", "image_style_prompt", "utc_now"),
+            "project_life_context": ("data", "clock"),
+            "unknown_life_context": ("clock",),
+        },
+        "qzone_bridge.controller": {
+            "QzoneDaemonController.list_feeds": "record_recent",
+            "QzoneDaemonController.publish_post": ("expected_login_uin", "retry_writes"),
+            "QzoneDaemonController.reply_comment": ("expected_login_uin", "retry_writes"),
+        },
+        "qzone_bridge.daemon": {
+            "QzoneDaemonService.list_feeds": "record_recent",
+            "QzoneDaemonService.publish_post": ("expected_login_uin", "retry_writes"),
+            "QzoneDaemonService.reply_comment": ("expected_login_uin", "retry_writes"),
+        },
+        "qzone_bridge.page_api": {
+            "QzonePageApi.__init__": (
+                "preload_scheduler",
+                "ai_comment_generator",
+                "ai_reply_generator",
+                "reply_lock",
+                "manual_reply_marker",
+                "life_draft_generator",
+                "life_capability_provider",
+                "draft_store",
+            )
+        },
+        "qzone_bridge.llm": {
+            "QzoneLLM.generate_text": ("inherit_persona",),
+            "QzoneLLM.generate_guarded_text": ("normalizer", "scope_timeout"),
+            "QzoneLLM.generate_persona_visual_projection": (
+                "allow_automatic", "inherit_persona_visual", "persona_visual_prompt",
+            ),
+            "QzoneLLM.prepare_persona_snapshot": ("require_pinned_provider",),
+        },
+        "qzone_bridge.persona_guard": {
+            "generation_scope": ("timeout", "kind", "phase"),
+            "generation_phase": ("timeout", "phase", "kind"),
+        },
+        "qzone_bridge.page_life": {
+            "PageLifeJobStore.fail": ("code", "phase"),
+        },
+        "qzone_bridge.persona": {"resolve_persona_prompt": ("resolved_umo",)},
     }
+    signature_contracts["qzone_bridge.page_api"].update({
+        "QzonePageApi.start_life_draft": ("body",),
+        "QzonePageApi.get_life_draft": ("params",),
+        "QzonePageApi.life_draft_preview": ("params",),
+    })
     for module_name, members in signature_contracts.items():
         module = sys.modules.get(module_name)
         if module is None:
             continue
         _verify_local_qzone_bridge_module(module_name, package_root)
-        for dotted_name, parameter in members.items():
+        for dotted_name, parameters in members.items():
             target: Any = module
             for part in dotted_name.split("."):
                 target = getattr(target, part, None)
                 if target is None:
                     return False
             try:
-                if parameter not in inspect.signature(target).parameters:
+                signature_parameters = inspect.signature(target).parameters
+                if isinstance(parameters, str):
+                    parameters = (parameters,)
+                if any(parameter not in signature_parameters for parameter in parameters):
                     return False
             except (TypeError, ValueError):
                 return False
@@ -714,16 +818,25 @@ from qzone_bridge.auto_comment import (
     AutoCommentPipelineResult,
     AutoCommentStateStore,
 )
+from qzone_bridge.auto_reply import AutoReplyConfig, AutoReplyService
 from qzone_bridge.controller import QzoneDaemonController
-from qzone_bridge.drafts import DraftPost, DraftStore
+from qzone_bridge.drafts import DraftPost, DraftStore, public_publish_result
 from qzone_bridge.errors import (
     DaemonUnavailableError,
     QzoneBridgeError,
     QzoneCookieAcquireError,
     QzoneNeedsRebind,
     QzoneParseError,
+    LifeGenerationError,
 )
 from qzone_bridge.llm import QzoneLLM
+from qzone_bridge.persona_guard import (
+    GenerationTimeoutError,
+    PersonaConsistencyError,
+    current_scope,
+    generation_phase,
+    generation_scope,
+)
 from qzone_bridge.local_media import resolve_trusted_local_media_path
 from qzone_bridge.media import (
     MEDIA_BASE64_SOURCE_KEYS,
@@ -765,6 +878,7 @@ from qzone_bridge.onebot_cookie import (
 from qzone_bridge.parser import normalize_uin, parse_cookie_text
 from qzone_bridge.page_api import QzonePageApi, page_error_payload
 from qzone_bridge.page_media import open_page_media_stream
+from qzone_bridge.life_context import LifeDepictionSnapshot, capture_life_inputs, project_life_context, unknown_life_context
 from qzone_bridge.post_service import QzonePostService
 from qzone_bridge.posts import PostStore
 from qzone_bridge.video import materialize_video_covers, materialize_video_sources
@@ -1030,17 +1144,32 @@ class QzoneStablePlugin(Star):
         self._last_page_feed_preload_at = 0.0
         self._auto_bind_bootstrap_succeeded = False
         self._scheduled_tasks: list[asyncio.Task] = []
+        self._reply_send_lock = asyncio.Lock()
         self._publisher_profile_cache: tuple[int, RenderProfile] | None = None
         self._publisher_profile_preload_task: asyncio.Task | None = None
         self.drafts = DraftStore(self.data_dir / "drafts.json")
         self.posts = PostStore(self.data_dir / "posts.json")
         self.llm = QzoneLLM(self._context, self.settings)
+        self.auto_reply_service = AutoReplyService(
+            controller=self.controller,
+            state_path=self.data_dir / "auto_reply_state.json",
+            config=AutoReplyConfig.from_settings(self.settings),
+            generate_reply=lambda post, comment: self._generate_reply_text(None, post, comment),
+            reply_lock=self._reply_send_lock,
+        )
         self.page_api = QzonePageApi(
             controller=self.controller,
             post_service_factory=self._post_service,
             settings=self.settings,
             status_provider=self._status_with_recovery,
             preload_scheduler=self._schedule_page_preload,
+            ai_comment_generator=lambda post: self._generate_comment_text(None, post),
+            ai_reply_generator=lambda post, comment: self._generate_reply_text(None, post, comment),
+            reply_lock=self._reply_send_lock,
+            manual_reply_marker=self.auto_reply_service.mark_manual_reply,
+            life_draft_generator=self._generate_life_web_draft,
+            life_capability_provider=self._page_life_capabilities,
+            draft_store=self.drafts,
         )
         self._pillowmd_style: Any | None = None
         self._pillowmd_style_dir = ""
@@ -1134,9 +1263,13 @@ class QzoneStablePlugin(Star):
             ("page/feed", self.page_feed, ["GET"], "Qzone Page feed"),
             ("page/detail", self.page_detail, ["GET"], "Qzone Page detail"),
             ("page/publish", self.page_publish, ["POST"], "Qzone Page publish"),
+            ("page/life-draft", self.page_life_draft, ["GET", "POST"], "Qzone Page Life draft"),
+            ("page/life-draft-preview", self.page_life_draft_preview, ["GET"], "Qzone Page Life draft preview"),
             ("page/like", self.page_like, ["POST"], "Qzone Page like"),
             ("page/comment", self.page_comment, ["POST"], "Qzone Page comment"),
             ("page/reply", self.page_reply, ["POST"], "Qzone Page reply"),
+            ("page/ai-comment", self.page_ai_comment, ["POST"], "Qzone Page AI comment draft"),
+            ("page/ai-reply", self.page_ai_reply, ["POST"], "Qzone Page AI reply draft"),
             ("page/delete", self.page_delete, ["POST"], "Qzone Page delete"),
             ("page/upload-media", self.page_upload_media, ["POST"], "Qzone Page upload media"),
             ("page/media", self.page_media, ["GET"], "Qzone Page media stream"),
@@ -1219,6 +1352,18 @@ class QzoneStablePlugin(Star):
         body = await self._page_json_body()
         return await self._page_json(lambda: self.page_api.publish(body))
 
+    async def page_life_draft(self):
+        method = str(getattr(_quart_request, "method", "GET") or "GET").upper()
+        if method == "POST":
+            body = await self._page_json_body()
+            return await self._page_json(lambda: self.page_api.start_life_draft(body))
+        params = await self._page_query_params()
+        return await self._page_json(lambda: self.page_api.get_life_draft(params))
+
+    async def page_life_draft_preview(self):
+        params = await self._page_query_params()
+        return await self._page_json(lambda: self.page_api.life_draft_preview(params))
+
     async def page_like(self):
         body = await self._page_json_body()
         return await self._page_json(lambda: self.page_api.like(body))
@@ -1230,6 +1375,14 @@ class QzoneStablePlugin(Star):
     async def page_reply(self):
         body = await self._page_json_body()
         return await self._page_json(lambda: self.page_api.reply(body))
+
+    async def page_ai_comment(self):
+        body = await self._page_json_body()
+        return await self._page_json(lambda: self.page_api.ai_comment(body))
+
+    async def page_ai_reply(self):
+        body = await self._page_json_body()
+        return await self._page_json(lambda: self.page_api.ai_reply(body))
 
     async def page_delete(self):
         body = await self._page_json_body()
@@ -2823,20 +2976,66 @@ class QzoneStablePlugin(Star):
         results: list[dict[str, Any]] = []
         for post in posts:
             comment_text = content.strip()
-            if not comment_text and auto_generate:
-                comment_text = await self._generate_comment_text(event, post)
-            if not comment_text:
-                raise QzoneBridgeError("评论内容为空")
-            payload = await self._post_service().comment_post(post, comment_text, private=private)
+            try:
+                if not comment_text and auto_generate:
+                    comment_text = await self._generate_comment_text(event, post)
+                if not comment_text:
+                    raise PersonaConsistencyError("REVIEW_FAILED")
+                payload = await self._post_service().comment_post(post, comment_text, private=private)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, QzoneBridgeError):
+                    public_message = self._error_text(exc)
+                    code = "BRIDGE_ERROR"
+                elif isinstance(exc, GenerationTimeoutError):
+                    public_message = "评论生成或审核超时，当前说说未评论。"
+                    code = "GENERATION_TIMEOUT"
+                elif isinstance(exc, PersonaConsistencyError):
+                    public_message = "评论生成或人格审核未通过，当前说说未评论。"
+                    code = exc.code
+                else:
+                    logger.debug("qzone comment item failed type=%s", type(exc).__name__)
+                    public_message = "评论处理失败，当前说说未评论。"
+                    code = "COMMENT_FAILED"
+                results.append({
+                    "post": QzonePostService.post_payload(post), "status": "failed",
+                    "error": {"code": code, "message": public_message},
+                })
+                continue
             item: dict[str, Any] = {
-                "post": QzonePostService.post_payload(post),
-                "comment": comment_text,
-                "result": payload,
+                "post": QzonePostService.post_payload(post), "comment": comment_text,
+                "result": payload, "status": "sent",
             }
-            if like_after_comment:
-                item["like_result"] = await self._post_service().like_post(post)
+            # Preserve the irreversible success before optional follow-up work.
             results.append(item)
+            if like_after_comment:
+                try:
+                    item["like_result"] = await self._post_service().like_post(post)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    item["like_error"] = {"code": "LIKE_FAILED", "message": "评论已发送，但点赞失败。"}
         return results
+
+    @staticmethod
+    def _comment_tool_payload(results: list[dict[str, Any]]) -> dict[str, Any]:
+        sent = sum(1 for item in results if item.get("status") == "sent")
+        failures = [item.get("error") for item in results if item.get("status") == "failed"]
+        like_failures = [item.get("like_error") for item in results if item.get("like_error")]
+        failed_count = len(failures) + len(like_failures)
+        if sent and failed_count:
+            message = f"已发送 {sent} 条评论，另有 {failed_count} 项未完成。"
+        elif sent:
+            message = f"已发送 {sent} 条评论。"
+        else:
+            message = "本次没有发送评论。"
+        return {
+            "ok": sent > 0,
+            "partial": bool(sent and failed_count),
+            "result": {"message": message, "count": sent, "failed_count": failed_count,
+                       "errors": [*failures, *like_failures]},
+        }
 
     async def _ask_llm_view_reply(
         self,
@@ -3618,12 +3817,16 @@ class QzoneStablePlugin(Star):
         post: PostPayload,
         *,
         sync_weibo: bool,
+        retry_writes: bool = True,
+        expected_login_uin: int | None = None,
     ) -> dict[str, Any]:
         return await self.controller.publish_post(
             content=post.content,
             sync_weibo=sync_weibo,
             media=[item.to_dict() for item in [*post.media, *post.attachments]],
             content_sanitized=True,
+            retry_writes=retry_writes,
+            expected_login_uin=expected_login_uin,
         )
 
     async def _publish_post_payload(
@@ -3632,6 +3835,10 @@ class QzoneStablePlugin(Star):
         *,
         sync_weibo: bool = False,
         event: AstrMessageEvent | None = None,
+        retry_writes: bool = True,
+        expected_login_uin: int | None = None,
+        on_prepared: Callable[[PostPayload], Awaitable[None]] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> tuple[PostPayload, dict[str, Any]]:
         post = await self._prepare_video_sources(post)
         render_post: PostPayload | None = None
@@ -3643,16 +3850,29 @@ class QzoneStablePlugin(Star):
                     "private-create + permission-update + public-verification chain."
                 )
             render_post = await self._prepare_publish_payload(post)
-            payload = await self._publish_daemon_video_post(post, sync_weibo=sync_weibo)
+            if on_prepared is not None:
+                await on_prepared(post)
+            if on_dispatch is not None:
+                on_dispatch()
+            payload = await self._publish_daemon_video_post(
+                post, sync_weibo=sync_weibo, retry_writes=retry_writes,
+                expected_login_uin=expected_login_uin,
+            )
             return render_post, payload
 
         if render_post is None:
             render_post = await self._prepare_publish_payload(post)
+        if on_prepared is not None:
+            await on_prepared(render_post)
+        if on_dispatch is not None:
+            on_dispatch()
         payload = await self.controller.publish_post(
             content=render_post.content,
             sync_weibo=sync_weibo,
             media=[item.to_dict() for item in render_post.media],
             content_sanitized=True,
+            retry_writes=retry_writes,
+            expected_login_uin=expected_login_uin,
         )
         return render_post, payload
 
@@ -3868,6 +4088,21 @@ class QzoneStablePlugin(Star):
         event: AstrMessageEvent | None,
         items: list[NewsItem],
     ) -> str:
+        async with generation_scope():
+            return await self._generate_original_news_post_text_scoped(event, items)
+
+    async def _generate_original_news_post_text_scoped(
+        self,
+        event: AstrMessageEvent | None,
+        items: list[NewsItem],
+    ) -> str:
+        adapter = self._llm_adapter()
+        await adapter.prepare_persona_snapshot(
+            event,
+            provider_id=str(getattr(self.settings, "news_provider_id", "") or self.settings.post_provider_id),
+            prefer_current_provider=True,
+            require_pinned_provider=False,
+        )
         for attempt in range(2):
             text = (await self._generate_news_post_text(event, items)).strip()
             if not text:
@@ -4095,6 +4330,10 @@ class QzoneStablePlugin(Star):
         return await self._llm_adapter().generate_comment_text(event, post)
 
     async def _generate_auto_comment_pipeline(self, post: QzonePost) -> AutoCommentPipelineResult:
+        async with generation_scope():
+            return await self._generate_auto_comment_pipeline_scoped(post)
+
+    async def _generate_auto_comment_pipeline_scoped(self, post: QzonePost) -> AutoCommentPipelineResult:
         config = AutoCommentPipelineConfig(
             enabled=bool(getattr(self.settings, "comment_pipeline_enabled", True)),
             judgment_provider_id=str(getattr(self.settings, "comment_judgment_provider_id", "") or ""),
@@ -4109,7 +4348,9 @@ class QzoneStablePlugin(Star):
             try:
                 return await self._generate_text(None, prompt, provider_id=provider_id, system_prompt=system_prompt)  # type: ignore[arg-type]
             except Exception as exc:
-                logger.debug("qzone auto-comment pipeline stage failed: %s", exc)
+                if isinstance(exc, PersonaConsistencyError):
+                    raise
+                logger.debug("qzone auto-comment pipeline stage failed")
                 return ""
 
         async def execute_comment(reasoning: str) -> str:
@@ -4122,7 +4363,9 @@ class QzoneStablePlugin(Star):
                         reasoning=reasoning,
                     )
                 except Exception as exc:
-                    logger.debug("qzone auto-comment execution provider failed: %s", exc)
+                    if isinstance(exc, PersonaConsistencyError):
+                        raise
+                    logger.debug("qzone auto-comment execution provider failed")
             return await self._generate_comment_text(None, post)  # type: ignore[arg-type]
 
         return await pipeline.run(post, generate_text=generate_stage, execute_comment=execute_comment)
@@ -4196,7 +4439,7 @@ class QzoneStablePlugin(Star):
             data = {}
         if not isinstance(data, dict):
             text = self._life_context_text(data)
-            return {"raw": data}, text
+            return data, text
         return data, self._life_context_text(data)
 
     @staticmethod
@@ -4216,37 +4459,89 @@ class QzoneStablePlugin(Star):
         return cleaned.strip()
 
     @staticmethod
-    def _fallback_life_image_prompt(life_context: str) -> str:
-        context = QzoneStablePlugin._clean_life_publish_text(life_context) or "今日份日常生活"
-        return f"真实手机自拍，{context}，自然光线，生活感场景，构图自然，画面清晰。"
+    def _fallback_life_image_prompt(life_context: str = "") -> str:
+        return "自然的生活随手构图，人物近景，表情与姿态放松，背景简洁，不推断具体地点或活动。"
 
-    async def _generate_life_image_prompt(self, event: AstrMessageEvent | None, life_context: str) -> str:
-        template = str(getattr(self.settings, "life_publish_image_prompt_template", "") or "").strip()
-        prompt = self._format_life_prompt_template(template, life_context=life_context).strip()
-        fallback_prompt = self._fallback_life_image_prompt(life_context)
+    @staticmethod
+    def _assemble_life_image_prompt(text: str, visual_reference: str, *, temporal_context: str = "本次生成时间：未知\n当前活动：未知。", style_prompt: str = "", current_plan_supported: bool = False, depiction_context: str = "") -> str:
+        cleaned = QzoneStablePlugin._clean_life_publish_text(text)
+        visual = str(visual_reference or "").strip()
+        for block in ("时间信息", "画风约束", "视觉参考"):
+            cleaned = re.sub(rf"<{block}>.*?</{block}>", "", cleaned, flags=re.DOTALL)
+        blocks = [f"<时间信息>\n{temporal_context.strip()}\n</时间信息>"]
+        if str(depiction_context or "").strip():
+            blocks.append(f"<本次选定形象>\n{depiction_context.strip()}\n</本次选定形象>")
+        if str(style_prompt or "").strip():
+            blocks.append(f"<画风约束>\n{str(style_prompt).strip()}\n</画风约束>")
+        if visual:
+            precedence = ("当前明确覆盖时段的计划可决定该时段服装与姿势；" if current_plan_supported else
+                "当前穿着和姿势未知；固定外貌与配饰作为基准，不从过期或未来日程推断。")
+            blocks.append(f"<视觉参考>\n{visual}\n{precedence}\n</视觉参考>")
+        return "\n\n".join(part for part in (cleaned.rstrip(), *blocks) if part).strip()
+
+    async def _generate_life_image_prompt(self, event: AstrMessageEvent | None, life_context: str, *, projection: Any = None, style_prompt: str | None = None, depiction: LifeDepictionSnapshot | None = None, provider_id: str | None = None, prompt_template: str | None = None, use_llm_prompt: bool | None = None, inherit_persona_visual: bool | None = None, persona_visual_prompt: str | None = None) -> str:
+        projection = projection or unknown_life_context()
+        style_prompt = str(getattr(self.settings, "life_publish_image_style_prompt", "") if style_prompt is None else style_prompt)
+        image_context = projection.image_context()
+        depiction_context = depiction.prompt_context() if depiction is not None else ""
+        template = str(getattr(self.settings, "life_publish_image_prompt_template", "") if prompt_template is None else prompt_template).strip()
+        prompt = self._format_life_prompt_template(template, life_context=image_context).strip()
+        fallback_prompt = self._fallback_life_image_prompt(image_context)
         if not prompt:
             prompt = fallback_prompt
-        if not getattr(self.settings, "life_publish_use_llm_image_prompt", True):
-            return self._clean_life_publish_text(prompt, fallback=fallback_prompt) or fallback_prompt
+        if image_context not in prompt:
+            prompt = f"{prompt}\n\n<时间信息>\n{image_context}\n</时间信息>"
+        prompt = f"{prompt}\n\n当前场景依据：\n{projection.image_scene_context()}".strip()
+        if depiction_context:
+            prompt += f"\n\n<本次选定形象>\n{depiction_context}\n</本次选定形象>"
+        if style_prompt.strip():
+            prompt += f"\n\n画风约束（保持构图动作意图，不覆盖角色原貌）：\n{style_prompt.strip()}"
+        call_event = event or self._scheduled_plugin_event(prompt=prompt)
+        llm = self._llm_adapter()
+        use_llm_prompt = bool(getattr(self.settings, "life_publish_use_llm_image_prompt", True)) if use_llm_prompt is None else bool(use_llm_prompt)
+        provider_id = str(self.settings.post_provider_id if provider_id is None else provider_id)
+        if use_llm_prompt:
+            await llm.prepare_persona_snapshot(
+                call_event, provider_id=provider_id, prefer_current_provider=True
+            )
+        visual_reference = await llm.generate_persona_visual_projection(
+            call_event,
+            provider_id=provider_id,
+            allow_automatic=use_llm_prompt,
+            inherit_persona_visual=inherit_persona_visual,
+            persona_visual_prompt=persona_visual_prompt,
+        )
+        visual_suffix = f"\n\n<视觉参考>\n{visual_reference}\n</视觉参考>" if visual_reference else ""
+        if not use_llm_prompt:
+            cleaned = self._clean_life_publish_text(prompt, fallback=fallback_prompt) or fallback_prompt
+            return self._assemble_life_image_prompt(cleaned, visual_reference, temporal_context=image_context,
+                style_prompt=style_prompt, current_plan_supported=projection.current_plan is not None,
+                depiction_context=depiction_context)
         system_prompt = (
             "你是给 OmniDraw 自拍模式写画面动作/场景提示词的助手。"
             "只输出最终提示词，不要输出 JSON、解释、标题或编号。"
-            "提示词要适合 generate_selfie：包含动作、场景、穿搭、光线、构图和生活氛围。"
+            "提示词要适合 generate_selfie：包含动作、构图和生活氛围；场景仅依据明确的当前时段计划，未知时采用中性人物近景。"
+            "服装姿势不得从过去或未来日程推断；采用给定画风约束并保留视觉参考中的固定外貌与配饰。"
         )
-        call_event = event or self._scheduled_plugin_event(prompt=prompt)
-        text = await self._llm_adapter().generate_text(
+        prompt = f"{prompt}{visual_suffix}"
+        text = await llm.generate_text(
             call_event,
             prompt,
-            provider_id=self.settings.post_provider_id,
+            provider_id=provider_id,
             system_prompt=system_prompt,
             prefer_current_provider=True,
+            inherit_persona=False,
         )
         cleaned = self._clean_life_publish_text(text)
         if cleaned:
-            return cleaned
+            return self._assemble_life_image_prompt(cleaned, visual_reference, temporal_context=image_context,
+                style_prompt=style_prompt, current_plan_supported=projection.current_plan is not None,
+                depiction_context=depiction_context)
         fallback = self._clean_life_publish_text(fallback_prompt, fallback=fallback_prompt) or fallback_prompt
         logger.debug("qzone life publish image prompt fell back to template prompt")
-        return fallback
+        return self._assemble_life_image_prompt(fallback, visual_reference, temporal_context=image_context,
+            style_prompt=style_prompt, current_plan_supported=projection.current_plan is not None,
+            depiction_context=depiction_context)
 
     async def _generate_life_caption(
         self,
@@ -4254,31 +4549,61 @@ class QzoneStablePlugin(Star):
         *,
         life_context: str,
         image_prompt: str,
+        projection: Any = None,
+        depiction: LifeDepictionSnapshot | None = None,
+        provider_id: str | None = None,
+        auto_caption: bool | None = None,
+        caption_template: str | None = None,
+        static_caption: str | None = None,
     ) -> str:
-        static_caption = str(getattr(self.settings, "life_publish_static_caption", "") or "").strip()
-        if not getattr(self.settings, "life_publish_auto_caption", True):
+        static_caption = str(getattr(self.settings, "life_publish_static_caption", "") if static_caption is None else static_caption).strip()
+        auto_caption = bool(getattr(self.settings, "life_publish_auto_caption", True)) if auto_caption is None else bool(auto_caption)
+        caption_template = str(getattr(self.settings, "life_publish_caption_prompt", "") if caption_template is None else caption_template)
+        provider_id = str(self.settings.post_provider_id if provider_id is None else provider_id)
+        if not auto_caption:
             return static_caption
-        template = str(getattr(self.settings, "life_publish_caption_prompt", "") or "").strip()
+        template = caption_template.strip()
         try:
             prompt = template.format(life_context=life_context, image_prompt=image_prompt)
         except Exception:
             prompt = f"{template}\n\n日程上下文：\n{life_context}\n\n自拍提示词：\n{image_prompt}"
+        time_rules = projection.caption_time_rules() if projection is not None else "过去只能明确写作回顾，未来只能写作计划；未知时不得推断当前活动。"
+        caption_facts = projection.caption_context() if projection is not None else ""
+        depiction_facts = depiction.prompt_context() if depiction is not None else ""
+        if depiction_facts:
+            caption_facts = f"{caption_facts}\n本次选定的画面设定：\n{depiction_facts}".strip()
+        if caption_facts and caption_facts not in life_context:
+            life_context = f"{life_context}\n\n{caption_facts}"
+        if caption_facts and caption_facts not in prompt:
+            prompt = f"{prompt}\n\n权威时间上下文：\n{caption_facts}"
+        if time_rules not in prompt:
+            prompt = f"{prompt}\n\n{time_rules}"
         system_prompt = (
             "你是 QQ 空间说说文案助手。只输出最终可发布的简短中文说说，"
             "不要解释，不要输出 JSON/Markdown/标题，语气自然有生活感。"
         )
-        text = await self._llm_adapter().generate_text(
+        scope = current_scope()
+        scope_timeout = max(0.001, scope.deadline - asyncio.get_running_loop().time()) if scope else 90.0
+        return await self._llm_adapter().generate_guarded_text(
             event,
             prompt,
-            provider_id=self.settings.post_provider_id,
+            provider_id=provider_id,
             system_prompt=system_prompt,
             prefer_current_provider=True,
+            normalizer=lambda value: self._clean_life_publish_text(value),
+            task_context=f"{template}\n\n{time_rules}",
+            authoritative_facts=f"{caption_facts}\n{time_rules}",
+            format_contract="Nonempty concise Chinese QQ Zone caption; only final publishable text following the configured caption instructions.",
+            fallback_text=static_caption,
+            scope_timeout=scope_timeout,
         )
-        return self._clean_life_publish_text(text, fallback=static_caption) or static_caption
 
     def _scheduled_plugin_event(self, *, prompt: str = "") -> Any:
+        from qzone_bridge.persona import resolve_context_umo
+
         sender_id = int((self.settings.admin_uins or [0])[0] or 0)
         group_id = int(getattr(self.settings, "manage_group", 0) or 0)
+        umo = resolve_context_umo(getattr(self, "_context", None), self.settings)
         message_text = str(prompt or "").strip()
         message_obj = SimpleNamespace(
             message=[],
@@ -4289,12 +4614,13 @@ class QzoneStablePlugin(Star):
 
         class _ScheduledEvent:
             def __init__(self, sender: int, group: int, text: str, obj: Any):
+                self._qzone_context_free = True
                 self.message_obj = obj
                 self.message_str = text
                 self.sender_id = sender
                 self.user_id = sender
                 self.group_id = group
-                self.unified_msg_origin = f"aiocqhttp:group:{group}" if group else f"aiocqhttp:private:{sender}"
+                self.unified_msg_origin = umo
 
             def get_sender_id(self) -> int:
                 return self.sender_id
@@ -4398,8 +4724,10 @@ class QzoneStablePlugin(Star):
         image_prompt: str,
         *,
         persona_id: str = "",
+        settings_snapshot: dict[str, Any] | None = None,
     ) -> tuple[list[PostMedia], dict[str, Any]]:
-        if not getattr(self.settings, "life_publish_use_omnidraw_selfie", True):
+        frozen = settings_snapshot or {}
+        if not frozen.get("use_omnidraw_selfie", getattr(self.settings, "life_publish_use_omnidraw_selfie", True)):
             return [], {"success": False, "message": "OmniDraw 自拍开关已关闭", "images": []}
         plugin = self._omnidraw_plugin()
         if plugin is None:
@@ -4414,18 +4742,18 @@ class QzoneStablePlugin(Star):
             "action": image_prompt,
             "count": 1,
             "aspect_ratio": str(
-                getattr(self.settings, "life_publish_aspect_ratio", "") or ""
+                frozen.get("aspect_ratio", getattr(self.settings, "life_publish_aspect_ratio", "")) or ""
             ),
-            "size": str(getattr(self.settings, "life_publish_size", "") or ""),
+            "size": str(frozen.get("size", getattr(self.settings, "life_publish_size", "")) or ""),
             "extra_params": str(
-                getattr(self.settings, "life_publish_extra_params", "") or ""
+                frozen.get("extra_params", getattr(self.settings, "life_publish_extra_params", "")) or ""
             ),
             "return_result": True,
             "refs": "",
         }
         if persona_id:
             kwargs["persona_id"] = persona_id
-        max_retries = self._life_publish_image_retry_count(self.settings)
+        max_retries = int(frozen.get("image_retry_count", self._life_publish_image_retry_count(self.settings)))
         total_attempts = max_retries + 1
         last_result: dict[str, Any] = {"success": False, "message": "", "images": []}
         last_exception: Exception | None = None
@@ -4447,20 +4775,20 @@ class QzoneStablePlugin(Star):
                 last_result = result
                 if attempt_index < total_attempts:
                     logger.warning(
-                        "qzone life publish OmniDraw selfie returned no image attempt=%s/%s; retrying: %s",
+                        "qzone life publish OmniDraw selfie returned no image attempt=%s/%s; retrying",
                         attempt_index,
                         total_attempts,
-                        message,
                     )
+            except GenerationTimeoutError:
+                raise
             except Exception as exc:
                 last_exception = exc
                 if attempt_index >= total_attempts:
                     raise
                 logger.warning(
-                    "qzone life publish OmniDraw selfie failed attempt=%s/%s; retrying: %s",
+                    "qzone life publish OmniDraw selfie failed attempt=%s/%s; retrying",
                     attempt_index,
                     total_attempts,
-                    exc,
                 )
             if attempt_index < total_attempts:
                 await asyncio.sleep(min(0.5, 0.1 * attempt_index))
@@ -4506,10 +4834,16 @@ class QzoneStablePlugin(Star):
             return LifePublishResult({"draft_id": draft.id, "mode": "draft", "message": "created draft"}, post)
         await self._ensure_cookie_ready(event)
         await self._ensure_daemon()
+        status = await self.controller.get_status(probe_daemon=False)
+        expected_login_uin = int(status.get("login_uin") or 0)
+        if expected_login_uin <= 0:
+            raise QzoneBridgeError("QQ空间登录账号尚未确认", code="QZONE_AUTH")
         payload = await self.controller.publish_post(
             content=post.content,
             media=[item.to_dict() for item in post.media],
             content_sanitized=True,
+            retry_writes=False,
+            expected_login_uin=expected_login_uin,
         )
         logger.info(
             "qzone scheduled life publish succeeded fid=%s text_length=%s media_count=%s",
@@ -4528,6 +4862,161 @@ class QzoneStablePlugin(Star):
         force_publish: bool = False,
         notify_admin: bool = True,
     ) -> dict[str, Any] | None:
+        prepared = await self._prepare_life_generation(
+            event, force_publish=force_publish, notify_admin=notify_admin
+        )
+        if prepared is None:
+            return None
+        post, life_keys, omnidraw_success = prepared
+        payload = await self._publish_or_draft_scheduled_post(
+            post, event=event, force_publish=force_publish, notify_admin=notify_admin
+        )
+        logger.info(
+            "qzone scheduled life publish finished mode=%s media_count=%s life_keys=%s omnidraw_success=%s",
+            "publish" if force_publish else getattr(self.settings, "life_publish_mode", "publish"),
+            len(post.media), ",".join(life_keys), omnidraw_success,
+        )
+        return payload
+
+    @staticmethod
+    def _life_budget_snapshot(settings: Any) -> tuple[int, int, int]:
+        """Freeze operation budgets synchronously before any context/tool await."""
+        return (
+            int(getattr(settings, "life_publish_generation_timeout_seconds", 300)),
+            int(getattr(settings, "life_publish_image_timeout_seconds", 180)),
+            int(getattr(settings, "life_publish_text_timeout_seconds", 90)),
+        )
+
+    @staticmethod
+    def _life_generation_failure(exc: Exception) -> LifeGenerationError:
+        if isinstance(exc, GenerationTimeoutError):
+            if exc.kind == "total":
+                code = "LIFE_TOTAL_TIMEOUT"
+            elif exc.kind == "image":
+                code = "LIFE_IMAGE_TIMEOUT"
+            else:
+                code = "LIFE_TEXT_TIMEOUT"
+            return LifeGenerationError(code, exc.phase)
+        if isinstance(exc, PersonaConsistencyError) and exc.code == "BUDGET_EXHAUSTED":
+            return LifeGenerationError("LIFE_CALL_BUDGET_EXHAUSTED", "generation")
+        if isinstance(exc, PersonaConsistencyError):
+            return LifeGenerationError("LIFE_PERSONA_FAILED", "caption")
+        return LifeGenerationError("LIFE_GENERATION_FAILED", "generation")
+
+    async def _prepare_life_generation(
+        self,
+        event: AstrMessageEvent | None,
+        *,
+        force_publish: bool,
+        notify_admin: bool,
+        progress_callback: Callable[[str], None] | None = None,
+    ) -> tuple[PostPayload, list[str], bool] | None:
+        total_seconds, image_seconds, text_seconds = self._life_budget_snapshot(self.settings)
+        started = asyncio.get_running_loop().time()
+        try:
+            async with generation_scope(timeout=total_seconds, kind="total", phase="context"):
+                return await self._auto_life_publish_once_scoped(
+                    event,
+                    force_publish=force_publish,
+                    notify_admin=notify_admin,
+                    progress_callback=progress_callback,
+                    image_timeout_seconds=image_seconds,
+                    text_timeout_seconds=text_seconds,
+                )
+        except (GenerationTimeoutError, PersonaConsistencyError) as exc:
+            safe = self._life_generation_failure(exc)
+            logger.warning(
+                "qzone life generation stopped code=%s phase=%s elapsed_seconds=%.3f total_budget_seconds=%s",
+                safe.code, safe.phase, asyncio.get_running_loop().time() - started, total_seconds,
+            )
+            raise safe from None
+        except Exception:
+            safe = LifeGenerationError("LIFE_GENERATION_FAILED", "generation")
+            logger.warning(
+                "qzone life generation stopped code=%s phase=%s elapsed_seconds=%.3f total_budget_seconds=%s",
+                safe.code, safe.phase, asyncio.get_running_loop().time() - started, total_seconds,
+            )
+            raise safe from None
+
+    async def _auto_life_publish_once_scoped(
+        self,
+        event: AstrMessageEvent | None = None,
+        *,
+        force_publish: bool = False,
+        notify_admin: bool = True,
+        progress_callback: Callable[[str], None] | None = None,
+        image_timeout_seconds: int = 180,
+        text_timeout_seconds: int = 90,
+    ) -> tuple[PostPayload, list[str], bool] | None:
+        def report(phase: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(phase)
+                except Exception:
+                    pass
+
+        report("preparing")
+        # Freeze time and rendering style before any external scheduler lookup or await.
+        life_settings = {
+            "provider_id": str(getattr(self.settings, "post_provider_id", "") or ""),
+            "image_prompt_template": str(getattr(self.settings, "life_publish_image_prompt_template", "") or ""),
+            "use_llm_image_prompt": bool(getattr(self.settings, "life_publish_use_llm_image_prompt", True)),
+            "auto_caption": bool(getattr(self.settings, "life_publish_auto_caption", True)),
+            "caption_prompt": str(getattr(self.settings, "life_publish_caption_prompt", "") or ""),
+            "static_caption": str(getattr(self.settings, "life_publish_static_caption", "") or ""),
+            "failure_policy": str(getattr(self.settings, "life_publish_failure_policy", "skip") or "skip"),
+            "use_omnidraw_selfie": bool(getattr(self.settings, "life_publish_use_omnidraw_selfie", True)),
+            "aspect_ratio": str(getattr(self.settings, "life_publish_aspect_ratio", "") or ""),
+            "size": str(getattr(self.settings, "life_publish_size", "") or ""),
+            "extra_params": str(getattr(self.settings, "life_publish_extra_params", "") or ""),
+            "image_retry_count": self._life_publish_image_retry_count(self.settings),
+            "inherit_persona_visual": bool(getattr(self.settings, "life_publish_inherit_persona_visual", True)),
+            "persona_visual_prompt": str(getattr(self.settings, "life_publish_persona_visual_prompt", "") or ""),
+        }
+        operation_inputs = capture_life_inputs(
+            getattr(self.settings, "life_publish_timezone", "Asia/Shanghai"),
+            getattr(self.settings, "life_publish_image_style_prompt", ""),
+        )
+        projection = unknown_life_context(operation_inputs.clock)
+        # Resolve the real Persona/provider snapshot before scheduler and OmniDraw
+        # awaits can mutate their settings or selected voice. This also covers the
+        # no-image-LLM path when caption generation still uses the provider.
+        needs_visual_persona = (
+            not life_settings["use_llm_image_prompt"]
+            and life_settings["inherit_persona_visual"]
+            and bool(life_settings["persona_visual_prompt"].strip())
+        )
+        snapshot_phase = "image_prompt" if life_settings["use_llm_image_prompt"] or needs_visual_persona else "caption"
+        snapshot_elapsed = 0.0
+        early_image_snapshot_failure: PersonaConsistencyError | None = None
+        if life_settings["use_llm_image_prompt"] or life_settings["auto_caption"] or needs_visual_persona:
+            llm = self._llm_adapter()
+            prepare_snapshot = getattr(llm, "prepare_persona_snapshot", None)
+            if callable(prepare_snapshot):
+                snapshot_event = event or self._scheduled_plugin_event(prompt="")
+                lookup_started = asyncio.get_running_loop().time()
+                try:
+                    async with generation_phase(timeout=text_timeout_seconds, phase=snapshot_phase, kind="text"):
+                        await prepare_snapshot(
+                            snapshot_event, provider_id=life_settings["provider_id"],
+                            prefer_current_provider=True,
+                            require_pinned_provider=bool(life_settings["use_llm_image_prompt"]),
+                        )
+                except PersonaConsistencyError as exc:
+                    # With no auto-caption, Persona resolution is part of the
+                    # optional image prompt stage; preserve the established
+                    # image failure policy for stable, non-budget failures.
+                    if (life_settings["use_llm_image_prompt"] and not life_settings["auto_caption"]
+                            and exc.code != "BUDGET_EXHAUSTED"):
+                        early_image_snapshot_failure = exc
+                    else:
+                        raise
+                finally:
+                    snapshot_elapsed = max(0.0, asyncio.get_running_loop().time() - lookup_started)
+        active_scope = current_scope()
+        if active_scope is not None:
+            active_scope.phase = "context"
+            active_scope.last_phase = "context"
         logger.info(
             "qzone scheduled life publish started event=%s force_publish=%s mode=%s failure_policy=%s use_life_context=%s use_llm_image_prompt=%s use_omnidraw_selfie=%s auto_caption=%s image_retry_count=%s",
             bool(event),
@@ -4542,82 +5031,144 @@ class QzoneStablePlugin(Star):
         )
         life_data: dict[str, Any] = {}
         try:
+            report("context")
             life_data, life_context = await self._get_life_context()
-        except Exception as exc:
+            scheduler_projection = project_life_context(life_data, operation_inputs.clock)
+            projection = scheduler_projection
+        except Exception:
             if getattr(self.settings, "life_publish_use_life_context", True):
-                logger.warning("qzone scheduled life publish skipped: life context failed: %s", exc)
-                if self.settings.life_publish_failure_policy != "text_only":
+                logger.warning("qzone scheduled life publish skipped: life context failed")
+                if life_settings["failure_policy"] != "text_only":
                     return
-            life_context = "暂无今日生活日程。"
-
-        persona_id = ""
+        depiction = LifeDepictionSnapshot()
         omni_plugin = self._omnidraw_plugin()
         resolver = getattr(omni_plugin, "resolve_selfie_context", None)
         if callable(resolver):
             try:
                 request = str(getattr(event, "message_str", "") or "")
+                import copy
                 selection = await self._maybe_await(
-                    resolver(request, life_context=life_data)
+                    resolver(request, life_context=copy.deepcopy(life_data))
                 )
-                persona_id = str(selection.get("persona_id") or "")
-                life_data = selection.get("life_context", life_data)
-                life_context = self._life_context_text(life_data)
-            except Exception as exc:  # noqa: BLE001 - Keep compatibility when an optional selector fails.
-                logger.warning(
-                    "qzone automatic selfie persona selection failed: %s", exc
-                )
+                selection = copy.deepcopy(selection) if isinstance(selection, dict) else {}
+                visual_persona_id = str(selection.get("persona_id") or "")[:120]
+                selected_data = selection.get("life_context", {})
+                selected_data = copy.deepcopy(selected_data) if isinstance(selected_data, dict) else {}
+                meta = selected_data.get("meta") if isinstance(selected_data.get("meta"), dict) else {}
+                outfit = str(selected_data.get("outfit") or selected_data.get("outfit_style") or "")[:400]
+                label = str(selected_data.get("selfie_persona") or meta.get("selfie_persona") or "")[:160]
+                depiction = LifeDepictionSnapshot(visual_persona_id, outfit, label)
+            except (PersonaConsistencyError, GenerationTimeoutError):
+                raise
+            except Exception as exc:  # noqa: BLE001 - Optional selector failures use existing path.
+                logger.warning("qzone automatic selfie persona selection failed (%s)", type(exc).__name__)
 
         image_prompt = ""
         media: list[PostMedia] = []
         omnidraw_result: dict[str, Any] = {"success": False, "images": []}
         image_flow_failed = False
+        image_prompt_timeout = max(
+            0.0, text_timeout_seconds - (snapshot_elapsed if snapshot_phase == "image_prompt" else 0.0)
+        )
+        caption_timeout = max(
+            0.0, text_timeout_seconds - (snapshot_elapsed if snapshot_phase == "caption" else 0.0)
+        )
         try:
-            image_prompt = await self._generate_life_image_prompt(event, life_context)
+            report("image")
+            if early_image_snapshot_failure is not None:
+                raise early_image_snapshot_failure
+            async with generation_phase(timeout=image_prompt_timeout, phase="image_prompt", kind="text"):
+                image_prompt = await self._generate_life_image_prompt(
+                    event, projection.caption_context(), projection=projection,
+                    style_prompt=operation_inputs.image_style_prompt, depiction=depiction,
+                    provider_id=life_settings["provider_id"],
+                    prompt_template=life_settings["image_prompt_template"],
+                    use_llm_prompt=life_settings["use_llm_image_prompt"],
+                    inherit_persona_visual=life_settings["inherit_persona_visual"],
+                    persona_visual_prompt=life_settings["persona_visual_prompt"],
+                )
             if not image_prompt.strip():
                 raise RuntimeError("LLM 未生成自拍提示词")
-            if persona_id:
-                media, omnidraw_result = await self._generate_life_selfie_media(
-                    event, image_prompt, persona_id=persona_id
-                )
-            else:
-                media, omnidraw_result = await self._generate_life_selfie_media(
-                    event, image_prompt
-                )
+            async with generation_phase(timeout=image_timeout_seconds, phase="image", kind="image"):
+                if depiction.visual_persona_id:
+                    media, omnidraw_result = await self._generate_life_selfie_media(
+                        event, image_prompt, persona_id=depiction.visual_persona_id, settings_snapshot=life_settings
+                    )
+                else:
+                    media, omnidraw_result = await self._generate_life_selfie_media(event, image_prompt, settings_snapshot=life_settings)
             if not media:
                 raise RuntimeError(str(omnidraw_result.get("message") or "OmniDraw 未返回图片"))
         except Exception as exc:
             image_flow_failed = True
-            logger.warning("qzone scheduled life publish image flow failed: %s", exc, exc_info=True)
-            if self.settings.life_publish_failure_policy != "text_only":
+            logger.warning("qzone scheduled life publish image flow failed")
+            if isinstance(exc, GenerationTimeoutError):
+                raise
+            if isinstance(exc, PersonaConsistencyError) and exc.code == "BUDGET_EXHAUSTED":
+                raise
+            if life_settings["failure_policy"] != "text_only":
                 return
 
         try:
-            caption = await self._generate_life_caption(event, life_context=life_context, image_prompt=image_prompt)
+            report("caption")
+            async with generation_phase(timeout=caption_timeout, phase="caption", kind="text"):
+                caption = await self._generate_life_caption(
+                    event, life_context=projection.caption_context(), image_prompt=image_prompt,
+                    projection=projection, depiction=depiction,
+                    provider_id=life_settings["provider_id"], auto_caption=life_settings["auto_caption"],
+                    caption_template=life_settings["caption_prompt"], static_caption=life_settings["static_caption"],
+                )
         except Exception as exc:
-            logger.warning("qzone scheduled life publish caption failed: %s", exc, exc_info=True)
-            if self.settings.life_publish_failure_policy != "text_only":
+            logger.warning("qzone scheduled life publish caption failed")
+            if isinstance(exc, GenerationTimeoutError):
+                raise
+            if isinstance(exc, PersonaConsistencyError):
+                raise
+            if life_settings["failure_policy"] != "text_only":
                 return
-            caption = str(getattr(self.settings, "life_publish_static_caption", "") or "")
+            caption = life_settings["static_caption"]
         if image_flow_failed and not media and not caption.strip():
             return
-        content = (caption or str(getattr(self.settings, "life_publish_static_caption", "") or "")).strip()
+        content = (caption or life_settings["static_caption"]).strip()
         if not content:
             content = "今日份生活碎片。"
         post = PostPayload(content=content, media=media)
-        payload = await self._publish_or_draft_scheduled_post(
+        return (
             post,
-            event=event,
-            force_publish=force_publish,
-            notify_admin=notify_admin,
-        )
-        logger.info(
-            "qzone scheduled life publish finished mode=%s media_count=%s life_keys=%s omnidraw_success=%s",
-            "publish" if force_publish else getattr(self.settings, "life_publish_mode", "publish"),
-            len(media),
-            ",".join(sorted(life_data.keys())) if isinstance(life_data, dict) else "",
+            sorted(life_data.keys()) if isinstance(life_data, dict) else [],
             bool(omnidraw_result.get("success")),
         )
-        return payload
+
+    def _page_life_capabilities(self) -> dict[str, Any]:
+        policy = str(getattr(self.settings, "life_publish_failure_policy", "skip") or "skip")
+        text_only = policy == "text_only"
+        use_context = bool(getattr(self.settings, "life_publish_use_life_context", True))
+        use_draw = bool(getattr(self.settings, "life_publish_use_omnidraw_selfie", True))
+        scheduler = self._life_scheduler_plugin()
+        draw = self._omnidraw_plugin()
+        scheduler_ready = bool(scheduler and callable(getattr(scheduler, "get_life_context", None)))
+        draw_ready = bool(draw and (callable(getattr(draw, "generate_selfie", None)) or callable(getattr(draw, "tool_generate_selfie", None))))
+        issues: list[str] = []
+        if use_context and not scheduler_ready:
+            issues.append("Life Scheduler 未就绪")
+        if not use_draw or not draw_ready:
+            issues.append("OmniDraw 未就绪")
+        can_generate = not issues or text_only
+        reason = "可生成草稿；模型/图片服务的实际可用性将在生成时确认。" if can_generate else "、".join(issues)
+        if text_only and issues:
+            reason = "当前策略允许纯文字草稿；" + "、".join(issues)
+        return {
+            "available": can_generate,
+            "message": reason,
+            "life_scheduler": "disabled" if not use_context else ("available" if scheduler_ready else "missing"),
+            "omnidraw": "disabled" if not use_draw else ("available" if draw_ready else "missing"),
+            "text_only_allowed": text_only,
+        }
+
+    async def _generate_life_web_draft(self, progress_callback: Callable[[str], None]) -> PostPayload | None:
+        prepared = await self._prepare_life_generation(
+            None, force_publish=False, notify_admin=False, progress_callback=progress_callback
+        )
+        return prepared[0] if prepared is not None else None
 
     @staticmethod
     def _cron_delay_seconds(cron: str, offset_seconds: int) -> float:
@@ -4650,6 +5201,9 @@ class QzoneStablePlugin(Star):
 
     def _start_scheduled_tasks(self) -> None:
         self._scheduled_tasks = [task for task in self._scheduled_tasks if not task.done()]
+        auto_reply_service = getattr(self, "auto_reply_service", None)
+        if auto_reply_service is not None:
+            auto_reply_service.start()
         if self.settings.publish_cron:
             logger.info(
                 "qzone scheduled publish configured cron=%s offset=%s life_publish_enabled=%s life_mode=%s life_failure_policy=%s",
@@ -5496,7 +6050,7 @@ class QzoneStablePlugin(Star):
                     comment_text=comment_text,
                 )
         except Exception as exc:
-            logger.debug("qzone probabilistic read/comment failed: %s", exc)
+            logger.debug("qzone probabilistic read/comment failed type=%s", type(exc).__name__)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("查看访客")
@@ -5599,19 +6153,41 @@ class QzoneStablePlugin(Star):
         comment_texts: dict[int, str] = {}
         commented_posts: list[QzonePost] = []
         for post in posts:
-            content = selection.comment_text or await self._generate_comment_text(event, post)
-            if not content.strip():
-                content = "挺有意思的。"
+            try:
+                content = selection.comment_text or await self._generate_comment_text(event, post)
+                if not content.strip():
+                    raise PersonaConsistencyError("REVIEW_FAILED")
+            except asyncio.CancelledError:
+                raise
+            except GenerationTimeoutError:
+                error_lines.append(f"第 {post.local_id} 条评论未发送：生成或审核超时。")
+                continue
+            except PersonaConsistencyError as exc:
+                label = "额度已用尽" if exc.code == "BUDGET_EXHAUSTED" else "人格审核未通过"
+                error_lines.append(f"第 {post.local_id} 条评论未发送：{label}。")
+                continue
+            except Exception:
+                error_lines.append(f"第 {post.local_id} 条评论未发送：生成失败。")
+                continue
             try:
                 await self._post_service().comment_post(post, content)
+            except asyncio.CancelledError:
+                raise
             except QzoneBridgeError as exc:
                 error_lines.append(f"第 {post.local_id} 条评论失败：{self._error_text(exc)}")
+                continue
+            except Exception:
+                error_lines.append(f"第 {post.local_id} 条评论失败：请求结果待确认。")
                 continue
             if self.settings.like_when_comment:
                 try:
                     await self._post_service().like_post(post)
+                except asyncio.CancelledError:
+                    raise
                 except QzoneBridgeError as exc:
                     error_lines.append(f"第 {post.local_id} 条已评论，但点赞失败：{self._error_text(exc)}")
+                except Exception:
+                    error_lines.append(f"第 {post.local_id} 条已评论，但点赞失败。")
             comment_texts[id(post)] = content
             commented_posts.append(post)
             lines.append(f"已评论第 {post.local_id} 条：{truncate(content, 60)}")
@@ -5694,14 +6270,14 @@ class QzoneStablePlugin(Star):
         except QzoneBridgeError as exc:
             yield self._command_result(event, self._error_text(exc))
             return
-        except Exception as exc:
-            logger.warning("qzone manual life publish failed: %s", exc, exc_info=True)
-            yield self._command_result(event, f"日常说说发布失败：{exc}")
+        except Exception:
+            logger.warning("qzone manual life publish failed")
+            yield self._command_result(event, "日常说说操作失败，请检查插件日志。")
             return
         if not payload:
             yield self._command_result(
                 event,
-                "日常说说发布已跳过：请检查 Life Scheduler、OmniDraw、LLM 配置，或将失败策略改为 text_only。",
+                "日常说说发布已跳过：请检查 Life Scheduler、OmniDraw 和 LLM 配置。",
             )
             return
         post = getattr(payload, "post", None)
@@ -5718,10 +6294,21 @@ class QzoneStablePlugin(Star):
         post = await self._collect_target_post_payload(event, topic, ("写说说", "写稿"))
         try:
             text = await self._generate_post_text(event, post.content)
+        except asyncio.CancelledError:
+            raise
+        except GenerationTimeoutError:
+            logger.info("qzone write feed generation stopped: deadline")
+            yield self._command_result(event, "稿件生成或审核超时，未创建待审核稿件。")
+            return
+        except PersonaConsistencyError as exc:
+            logger.info("qzone write feed generation stopped code=%s", exc.code)
+            yield self._command_result(event, "稿件生成或人格审核未通过，未创建待审核稿件。")
+            return
         except Exception as exc:
-            logger.warning("qzone write feed generation failed: %s", exc)
-            text = ""
-        post.content = text.strip() or post.content
+            logger.warning("qzone write feed generation failed type=%s", type(exc).__name__)
+            yield self._command_result(event, "稿件生成失败，未创建待审核稿件。")
+            return
+        post.content = text.strip()
         if not post.content.strip() and not post.media:
             yield self._command_result(event, "说说生成失败。")
             return
@@ -5972,15 +6559,28 @@ class QzoneStablePlugin(Star):
             comment = comments[comment_position - 1] if comment_position else comments[-1]
             content = await self._generate_reply_text(event, post, comment)
             if not content.strip():
-                content = "收到啦。"
-            payload = await self.controller.reply_comment(
-                hostuin=hostuin,
-                fid=fid,
-                commentid=comment.commentid,
-                comment_uin=comment.uin,
-                content=content.strip(),
-                appid=post.appid,
-            )
+                raise PersonaConsistencyError("REVIEW_FAILED")
+            async with self._reply_send_lock:
+                payload = await self.controller.reply_comment(
+                    hostuin=hostuin,
+                    fid=fid,
+                    commentid=comment.commentid,
+                    comment_uin=comment.uin,
+                    content=content.strip(),
+                    appid=post.appid,
+                )
+                await self.auto_reply_service.mark_manual_reply(
+                    int(status.get("login_uin") or 0), hostuin, fid, comment.commentid, comment.uin
+                )
+        except asyncio.CancelledError:
+            raise
+        except GenerationTimeoutError:
+            yield self._command_result(event, "回复生成或审核超时，未发送回复。")
+            return
+        except PersonaConsistencyError as exc:
+            reason = "生成额度已用尽" if exc.code == "BUDGET_EXHAUSTED" else "人格审核未通过"
+            yield self._command_result(event, f"{reason}，未发送回复。")
+            return
         except QzoneBridgeError as exc:
             yield self._command_result(event, self._error_text(exc))
             return
@@ -6076,39 +6676,76 @@ class QzoneStablePlugin(Star):
         if draft is None:
             yield self._command_result(event, f"稿件 #{draft_id} 不存在。")
             return
-        if draft.status != "pending":
+        published_snapshot = draft.publish_snapshot if draft.status == "published" and isinstance(draft.publish_snapshot, dict) else {}
+        if draft.status not in {"pending", "published"} or (draft.status == "published" and not isinstance(published_snapshot.get("content"), str)):
             yield self._command_result(event, f"稿件 #{draft.id} 当前是 {draft.status}，不能过稿。")
             return
-        failure = ""
-
-        def claim_approved(current: DraftPost) -> None:
-            nonlocal failure
-            if current.status != "pending":
-                failure = current.status
-                return
-            current.status = "approved"
-
-        claimed = await self.drafts.update_async(draft.id, claim_approved)
-        if claimed is None:
-            yield self._command_result(event, f"稿件 #{draft_id} 不存在。")
-            return
-        if failure:
-            yield self._command_result(event, f"稿件 #{claimed.id} 当前是 {failure}，不能过稿。")
-            return
-        draft = claimed
-        post = PostPayload(content=self._draft_publish_content(draft), media=normalize_media_list(draft.media))
+        post = (
+            PostPayload(content=published_snapshot["content"], media=normalize_media_list(published_snapshot.get("media") or []))
+            if draft.status == "published" else
+            PostPayload(content=self._draft_publish_content(draft), media=normalize_media_list(draft.media))
+        )
+        publish_sync_weibo = bool(published_snapshot.get("sync_weibo")) if draft.status == "published" else False
+        claim_content = published_snapshot["content"] if draft.status == "published" else post.content
+        claim_media = list(published_snapshot.get("media") or []) if draft.status == "published" else [item.to_dict() for item in post.media]
         profile_task: asyncio.Task | None = None
+        claim: dict[str, Any] | None = None
+        digest = ""
+        dispatched = False
         try:
             await self._ensure_cookie_ready(event)
+            status = await self.controller.get_status(probe_daemon=False)
+            account_uin = int(status.get("login_uin") or status.get("uin") or 0)
+            if account_uin <= 0 or status.get("needs_rebind"):
+                raise QzoneNeedsRebind("请先绑定有效 QQ 账号后发布稿件。")
+            claim = await self.drafts.claim_publish_async(
+                draft.id,
+                account_uin=account_uin,
+                content=claim_content,
+                media=claim_media,
+                sync_weibo=publish_sync_weibo,
+                life_job_id=draft.life_job_id,
+                life_owner_uin=draft.life_owner_uin,
+            )
+            if claim.get("state") == "already_published":
+                receipt = public_publish_result(claim.get("result"))
+                fid_note = f"（说说编号 {receipt['fid']}）" if receipt.get("fid") else ""
+                yield self._command_result(event, f"稿件 #{draft.id} 已发布{fid_note}。")
+                return
+            if claim.get("state") != "acquired":
+                yield self._command_result(event, f"稿件 #{draft.id} 当前发布状态为 {claim.get('state')}，操作已停止。")
+                return
+            digest = str(claim["digest"])
+
+            async def persist_final(prepared: PostPayload) -> None:
+                nonlocal digest
+                final_media = [item.to_dict() for item in [*prepared.media, *prepared.attachments]]
+                next_digest = await self.drafts.snapshot_publish_async(
+                    draft.id, token=str(claim["token"]), account_uin=account_uin,
+                    content=prepared.content, media=final_media, sync_weibo=False,
+                )
+                if not next_digest:
+                    raise RuntimeError("draft publication snapshot was not persisted")
+                digest = next_digest
+
+            def mark_dispatch() -> None:
+                nonlocal dispatched
+                dispatched = True
+
             profile_task = self._schedule_publisher_profile(event)
-            post, payload = await self._publish_post_payload(post, event=event)
+            post, payload = await self._publish_post_payload(
+                post, event=event, retry_writes=False, expected_login_uin=account_uin,
+                on_prepared=persist_final, on_dispatch=mark_dispatch,
+            )
             published_fid = str(payload.get("fid") or "")
-
-            def mark_published(current: DraftPost) -> None:
-                current.status = "published"
-                current.published_fid = published_fid
-
-            updated_draft = await self.drafts.update_async(draft.id, mark_published) or draft
+            if not published_fid and not (payload.get("verified") is True and payload.get("success") is True):
+                raise RuntimeError("protected publication returned no positive success receipt")
+            if not await self.drafts.complete_publish_async(
+                draft.id, token=str(claim["token"]), account_uin=account_uin,
+                digest=digest, result=public_publish_result({**payload, "fid": published_fid}),
+            ):
+                raise RuntimeError("draft publication completion was not persisted")
+            updated_draft = await self.drafts.get_async(draft.id) or draft
             if published_fid:
                 login_uin = 0
                 try:
@@ -6125,16 +6762,43 @@ class QzoneStablePlugin(Star):
                 )
                 await self._post_store().upsert_async(saved_post)
             await self._notify_draft_author(event, updated_draft, f"你的投稿 #{updated_draft.id} 已通过并发布。")
-        except QzoneBridgeError as exc:
+        except asyncio.CancelledError:
             if profile_task is not None:
                 profile_task.cancel()
-
-            def rollback_approved(current: DraftPost) -> None:
-                if current.status == "approved":
-                    current.status = "pending"
-
-            await self.drafts.update_async(draft.id, rollback_approved)
-            yield self._command_result(event, self._error_text(exc))
+            if claim is not None:
+                if dispatched:
+                    await asyncio.shield(self.drafts.mark_unknown_async(
+                        draft.id, token=str(claim["token"]), account_uin=account_uin,
+                        digest=digest, diagnostic={"code": "CANCELLED", "phase": "controller_call"},
+                    ))
+                else:
+                    await asyncio.shield(self.drafts.release_publish_async(
+                        draft.id, token=str(claim["token"]), account_uin=account_uin, digest=digest,
+                    ))
+            raise
+        except Exception as exc:
+            if profile_task is not None:
+                profile_task.cancel()
+            trusted_pre_dispatch = False
+            if type(exc) is DaemonUnavailableError:
+                detail = getattr(exc, "detail", None)
+                trusted_pre_dispatch = isinstance(detail, dict) and detail.get("request_dispatched") is False
+            if trusted_pre_dispatch:
+                dispatched = False
+            if claim is not None:
+                if dispatched:
+                    await self.drafts.mark_unknown_async(
+                        draft.id, token=str(claim["token"]), account_uin=account_uin,
+                        digest=digest, diagnostic={"code": type(exc).__name__, "phase": "controller_call"},
+                    )
+                else:
+                    await self.drafts.release_publish_async(
+                        draft.id, token=str(claim["token"]), account_uin=account_uin, digest=digest,
+                    )
+            if trusted_pre_dispatch:
+                yield self._command_result(event, "后台请求确认未发送；稿件声明已释放，可由管理员明确再次执行过稿。")
+            else:
+                yield self._command_result(event, self._error_text(exc) if isinstance(exc, QzoneBridgeError) else "稿件发布失败，状态已保留，请查询后再操作。")
             return
         yield await self._publish_result(event, post, payload, profile_task=profile_task)
 
@@ -6525,15 +7189,14 @@ class QzoneStablePlugin(Star):
                 results.append({"action": "like", "result": result})
             if results:
                 tool = "qzone_comment_post" if wants_comment else "qzone_like_post"
-                payload = {
-                    "ok": True,
-                    "tool": tool,
-                    "result": {
-                        "message": "评论发好了。" if wants_comment else "点赞点好了。",
-                        "summary": truncate(post.summary or "", 80),
-                        "count": len(results),
-                    },
-                }
+                if wants_comment:
+                    summary = self._comment_tool_payload(results)
+                    payload = {**summary, "tool": tool,
+                               "result": {**summary["result"], "summary": truncate(post.summary or "", 80)}}
+                else:
+                    payload = {"ok": True, "tool": tool,
+                               "result": {"message": "点赞点好了。", "summary": truncate(post.summary or "", 80),
+                                          "count": len(results)}}
                 self._log_tool_call_result({**payload, "arguments": {"user_id": user_id, "pos": pos}})
                 return await self._ask_llm_tool_reply(
                     event,
@@ -6755,13 +7418,9 @@ class QzoneStablePlugin(Star):
                         private=False,
                         like_after_comment=wants_like,
                     )
-                    payload = {
-                        "ok": True,
-                        "tool": "qzone_comment_post",
-                        "result": {"message": "评论发好了。", "count": len(results)},
-                    }
+                    payload = {**self._comment_tool_payload(results), "tool": "qzone_comment_post"}
                     self._log_tool_call_result({**payload, "arguments": {"target_uin": selection.target_uin, "selector": selector}})
-                    text = await self._ask_llm_tool_reply(event, payload, "评论发好了。")
+                    text = await self._ask_llm_tool_reply(event, payload, payload["result"]["message"])
                     return text
                 like_payloads = [await self._post_service().like_post(post) for post in posts]
                 payload = {
@@ -6933,10 +7592,11 @@ class QzoneStablePlugin(Star):
             return text
         log_payload = {"ok": True, "tool": "qzone_comment_post", "arguments": arguments, "result": results}
         self._log_tool_call_result(log_payload)
+        tool_summary = self._comment_tool_payload(results)
         text = await self._ask_llm_tool_reply(
             event,
-            {"ok": True, "tool": "qzone_comment_post", "result": {"message": "评论发好了。", "count": len(results)}},
-            "评论发好了。",
+            {**tool_summary, "tool": "qzone_comment_post"},
+            tool_summary["result"]["message"],
         )
         return text
 
@@ -7158,6 +7818,12 @@ class QzoneStablePlugin(Star):
         return text
 
     async def terminate(self):
+        page_api = getattr(self, "page_api", None)
+        if page_api is not None:
+            await page_api.close()
+        auto_reply_service = getattr(self, "auto_reply_service", None)
+        if auto_reply_service is not None:
+            await auto_reply_service.stop()
         for task in self._scheduled_tasks:
             task.cancel()
         if self._scheduled_tasks:
