@@ -285,12 +285,61 @@ class QzoneDaemonController:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         return self.data_dir / "daemon.log"
 
+    DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024
+    DAEMON_LOG_BACKUP_COUNT = 2
+
+    @classmethod
+    def _rotate_daemon_log_if_needed(
+        cls,
+        path: Path,
+        *,
+        max_bytes: int | None = None,
+        backup_count: int | None = None,
+    ) -> None:
+        limit = cls.DAEMON_LOG_MAX_BYTES if max_bytes is None else int(max_bytes)
+        backups = cls.DAEMON_LOG_BACKUP_COUNT if backup_count is None else int(backup_count)
+        if limit <= 0:
+            return
+        try:
+            if not path.is_file() or path.stat().st_size < limit:
+                return
+        except OSError:
+            return
+        try:
+            if backups <= 0:
+                with path.open("w", encoding="utf-8"):
+                    pass
+                return
+            oldest = path.with_name(f"{path.name}.{backups}")
+            if oldest.exists():
+                oldest.unlink(missing_ok=True)
+            for idx in range(backups - 1, 0, -1):
+                src = path.with_name(f"{path.name}.{idx}")
+                dst = path.with_name(f"{path.name}.{idx + 1}")
+                if src.exists():
+                    src.replace(dst)
+            path.replace(path.with_name(f"{path.name}.1"))
+        except OSError:
+            try:
+                with path.open("w", encoding="utf-8"):
+                    pass
+            except OSError:
+                pass
+
     @staticmethod
     def _tail_text(path: Path, *, max_chars: int = 4000) -> str:
         try:
             if not path.exists():
                 return ""
-            text = path.read_text(encoding="utf-8", errors="replace")
+            max_bytes = max(max_chars * 4, 4096)
+            with path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                if size > max_bytes:
+                    handle.seek(-max_bytes, os.SEEK_END)
+                else:
+                    handle.seek(0)
+                text = handle.read().decode("utf-8", errors="replace")
         except Exception:
             return ""
         if len(text) <= max_chars:
@@ -315,12 +364,14 @@ class QzoneDaemonController:
     def _open_daemon_log_file(self):
         try:
             log_path = self._daemon_log_path()
+            self._rotate_daemon_log_if_needed(log_path)
             return log_path, log_path.open("a", encoding="utf-8", buffering=1)
         except OSError as primary_exc:
             fallback_dir = Path(tempfile.gettempdir()) / "astrbot_qzone_daemon_logs"
             fallback_path = fallback_dir / f"daemon-{os.getpid()}.log"
             try:
                 fallback_dir.mkdir(parents=True, exist_ok=True)
+                self._rotate_daemon_log_if_needed(fallback_path)
                 log.warning(
                     "qzone daemon log is not writable, using fallback log %s: %s",
                     fallback_path,
