@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import sys
 import traceback
 from datetime import datetime
@@ -49,9 +50,37 @@ class _StandaloneLogger:
         except Exception:
             return " ".join([text, *(str(item) for item in args)])
 
+    @staticmethod
+    def _max_log_bytes() -> int:
+        raw = os.getenv("QZONE_DAEMON_LOG_MAX_BYTES", str(5 * 1024 * 1024)).strip()
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 5 * 1024 * 1024
+
+    @classmethod
+    def _enforce_stderr_limit(cls) -> None:
+        max_bytes = cls._max_log_bytes()
+        if max_bytes <= 0:
+            return
+        stream = sys.stderr
+        if stream is None:
+            return
+        try:
+            fd = stream.fileno()
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
+                return
+            stream.flush()
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+        except (OSError, ValueError, AttributeError):
+            return
+
     def _write(self, level: str, message: object, *args: Any, exc_info: Any = None, **_: Any) -> None:
         if not self._enabled(level):
             return
+        self._enforce_stderr_limit()
         timestamp = datetime.now().isoformat(timespec="seconds")
         print(
             f"{timestamp} {level} {self.name}: {self._format(message, args)}",

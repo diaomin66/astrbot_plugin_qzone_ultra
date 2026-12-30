@@ -42,6 +42,8 @@ LEGACY_MIGRATION_SENTINEL = ".legacy-qzone-migration.json"
 LEGACY_MIGRATION_LOCK = ".legacy-qzone-migration.lock"
 AUTO_BIND_RETRY_ATTEMPTS = 3
 AUTO_BIND_RETRY_DELAY_SECONDS = 1.0
+AUTO_BIND_FAILURE_COOLDOWN_BASE_SECONDS = 60.0
+AUTO_BIND_FAILURE_COOLDOWN_MAX_SECONDS = 1800.0
 UNKNOWN_POST_TIME_TEXT = "未知时间"
 
 SENSITIVE_LOG_KEYS = {
@@ -1029,6 +1031,9 @@ class QzoneStablePlugin(Star):
         self._page_feed_preload_task: asyncio.Task | None = None
         self._last_page_feed_preload_at = 0.0
         self._auto_bind_bootstrap_succeeded = False
+        self._auto_bind_failure_count = 0
+        self._auto_bind_next_retry_at = 0.0
+        self._auto_bind_last_error_key: str | None = None
         self._scheduled_tasks: list[asyncio.Task] = []
         self._publisher_profile_cache: tuple[int, RenderProfile] | None = None
         self._publisher_profile_preload_task: asyncio.Task | None = None
@@ -5228,7 +5233,7 @@ class QzoneStablePlugin(Star):
                 except Exception as exc:
                     last_error = QzoneCookieAcquireError(f"自动绑定 Cookie 失败：{exc}")
 
-                logger.warning(
+                logger.debug(
                     "qzone auto bind attempt %s/%s failed: %s",
                     attempt,
                     AUTO_BIND_RETRY_ATTEMPTS,
@@ -5315,8 +5320,34 @@ class QzoneStablePlugin(Star):
         try:
             await self._ensure_cookie_ready(event, force=force_refresh, source="onebot")
         except QzoneBridgeError as exc:
-            logger.warning("qzone auto bind on %s failed: %s", trigger, exc)
+            failure_count = int(getattr(self, "_auto_bind_failure_count", 0) or 0) + 1
+            self._auto_bind_failure_count = failure_count
+            cooldown = min(
+                AUTO_BIND_FAILURE_COOLDOWN_BASE_SECONDS * (2 ** (failure_count - 1)),
+                AUTO_BIND_FAILURE_COOLDOWN_MAX_SECONDS,
+            )
+            self._auto_bind_next_retry_at = time.monotonic() + cooldown
+            error_key = str(exc)
+            if error_key != getattr(self, "_auto_bind_last_error_key", None):
+                self._auto_bind_last_error_key = error_key
+                logger.warning(
+                    "qzone auto bind on %s failed (next retry in %.0fs): %s",
+                    trigger,
+                    cooldown,
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "qzone auto bind on %s still failing (attempt #%s, next retry in %.0fs): %s",
+                    trigger,
+                    failure_count,
+                    cooldown,
+                    exc,
+                )
             return False
+        self._auto_bind_failure_count = 0
+        self._auto_bind_next_retry_at = 0.0
+        self._auto_bind_last_error_key = None
         await self._prewarm_daemon_if_cookie_ready(trigger)
         return True
 
@@ -5331,6 +5362,9 @@ class QzoneStablePlugin(Star):
         if task is not None and not task.done():
             return
         if bool(getattr(self, "_auto_bind_bootstrap_succeeded", False)) and not force_refresh:
+            return
+        next_retry_at = float(getattr(self, "_auto_bind_next_retry_at", 0.0) or 0.0)
+        if next_retry_at > 0.0 and time.monotonic() < next_retry_at:
             return
         if event is not None and self._capture_onebot_client(event) is None and self.settings.auto_bind_cookie:
             return
